@@ -1,0 +1,23 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "mixlog"
+version = "0.1.0"
+description = "Model-free mixed-audio measurement and render QC CLI using FFmpeg/FFprobe, with CueFold JSON and Audacity label export."
+readme = "README.md"
+license = { text = "MIT" }
+authors = [{ name = "Uday Pratap Singh" }]
+requires-python = ">=3.10"
+dependencies = []
+
+[project.urls]
+Homepage = "https://github.com/Udaycreate/mixlog"
+Repository = "https://github.com/Udaycreate/mixlog"
+
+[project.scripts]
+mixlog = "mixlog.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["mixlog*"]

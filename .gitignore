@@ -1,0 +1,15 @@
+__pycache__/
+*.py[cod]
+*.egg-info/
+dist/
+build/
+.venv/
+.pytest_cache/
+*.mp4
+*.mkv
+*.mov
+*.wav
+*.m4a
+*.flac
+.DS_Store
+Thumbs.db
