@@ -1,4 +1,4 @@
-"""Output formatters for MixLog reports (JSON, CSV, Markdown, Audacity labels, CueFold)."""
+"""Output formatters for MixLog single-file and batch reports."""
 
 from __future__ import annotations
 
@@ -61,6 +61,47 @@ def format_labels(report: dict[str, Any]) -> str:
         label = n["text"].replace("\t", " ").replace("\n", " ")
         lines.append(f"{start_s:.3f}\t{end_s:.3f}\t{label}")
     return "\n".join(lines) + "\n"
+
+
+def _fmt_clock(ms: int, sep: str) -> str:
+    total_s, rem_ms = divmod(ms, 1000)
+    hours, rem_s = divmod(total_s, 3600)
+    minutes, seconds = divmod(rem_s, 60)
+    return f"{hours:02d}:{minutes:02d}:{seconds:02d}{sep}{rem_ms:03d}"
+
+
+def format_srt(report: dict[str, Any]) -> str:
+    """Export near-silence and clipping events as SRT sidecar subtitles."""
+    notes = _marker_notes(report)
+    if not notes:
+        return ""
+    blocks = []
+    for idx, n in enumerate(notes, start=1):
+        start_ms = n["start"]
+        end_ms = n["end"] if n["end"] is not None else start_ms + 2000
+        blocks.append(
+            f"{idx}\r\n"
+            f"{_fmt_clock(start_ms, ',')} --> {_fmt_clock(end_ms, ',')}\r\n"
+            f"{n['text']}\r\n"
+        )
+    return "\r\n".join(blocks)
+
+
+def format_vtt(report: dict[str, Any]) -> str:
+    """Export near-silence and clipping events as WebVTT sidecar subtitles."""
+    notes = _marker_notes(report)
+    if not notes:
+        return "WEBVTT\n"
+    blocks = ["WEBVTT"]
+    for idx, n in enumerate(notes, start=1):
+        start_ms = n["start"]
+        end_ms = n["end"] if n["end"] is not None else start_ms + 2000
+        blocks.append(
+            f"{idx}\n"
+            f"{_fmt_clock(start_ms, '.')} --> {_fmt_clock(end_ms, '.')}\n"
+            f"{n['text']}"
+        )
+    return "\n\n".join(blocks) + "\n"
 
 
 def format_cuefold(report: dict[str, Any]) -> str:
@@ -138,4 +179,115 @@ def format_markdown(report: dict[str, Any]) -> str:
     for item in report.get("limitations") or []:
         lines.append(f"- {item}")
 
+    return "\n".join(lines) + "\n"
+
+
+def _md_cell(value: str) -> str:
+    return value.replace("|", "\\|").replace("\r", " ").replace("\n", " ")
+
+
+def format_batch_csv(batch: dict[str, Any]) -> str:
+    """Export one summary row per analyzed file for spreadsheets or CI."""
+    buf = io.StringIO()
+    writer = csv.writer(buf, lineterminator="\n")
+    writer.writerow(
+        [
+            "file",
+            "status",
+            "duration_s",
+            "integrated_lufs",
+            "lra_lu",
+            "true_peak_dbtp",
+            "rms_median_dbfs",
+            "peak_max_dbfs",
+            "clipping_samples",
+            "silence_spans",
+            "silence_total_s",
+            "warnings",
+            "sha256",
+            "error",
+        ]
+    )
+    for item in batch.get("items") or []:
+        rep = item.get("report")
+        if rep is None:
+            writer.writerow([item.get("file", ""), item.get("status", "error"), "", "", "", "", "", "", "", "", "", "", "", item.get("error") or ""])
+            continue
+        prof = rep.get("profile") or {}
+        loud = rep.get("loudness") or {}
+        src = rep.get("source") or {}
+        silences = prof.get("near_silence_spans") or []
+        warnings = [f["kind"] for f in rep.get("findings") or [] if f.get("severity") == "warn"]
+        writer.writerow(
+            [
+                item.get("file", ""),
+                item.get("status", "ok"),
+                prof.get("duration_seconds", ""),
+                loud.get("integrated_lufs", "") if loud.get("integrated_lufs") is not None else "",
+                loud.get("lra_lu", "") if loud.get("lra_lu") is not None else "",
+                loud.get("true_peak_dbtp", "") if loud.get("true_peak_dbtp") is not None else "",
+                prof.get("rms_dbfs_median", ""),
+                prof.get("peak_dbfs_max", ""),
+                prof.get("clipping_samples_total", 0),
+                len(silences),
+                round(sum(float(s.get("duration_s") or 0.0) for s in silences), 3),
+                ";".join(warnings),
+                src.get("sha256", ""),
+                "",
+            ]
+        )
+    return buf.getvalue()
+
+
+def format_batch_markdown(batch: dict[str, Any]) -> str:
+    """Render a side-by-side Markdown comparison table for a batch of files."""
+    summary = batch.get("summary") or {}
+    lines = [
+        "# MixLog Batch Audio QC",
+        "",
+        (
+            f"- **Files:** `{summary.get('total_files', 0)}` total "
+            f"(`{summary.get('ok_files', 0)}` OK · "
+            f"`{summary.get('warn_files', 0)}` WARN · "
+            f"`{summary.get('error_files', 0)}` ERROR)"
+        ),
+        f"- **Total Duration:** `{summary.get('total_duration_s', 0)} s`",
+        f"- **Total Clipping Samples:** `{summary.get('total_clipping_samples', 0)}`",
+        f"- **Total Near-Silence:** `{summary.get('total_silence_s', 0)} s`",
+        "",
+        "| File | Status | Dur (s) | LUFS | LRA | True Peak | Median RMS | Clip | Silence (s) |",
+        "| --- | :---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+    ]
+    detail_lines: list[str] = []
+    for item in batch.get("items") or []:
+        name = _md_cell(str(item.get("file_name") or item.get("file") or "unknown"))
+        status = str(item.get("status") or "ok").upper()
+        rep = item.get("report")
+        if rep is None:
+            lines.append(f"| {name} | {status} | — | — | — | — | — | — | — |")
+            detail_lines.append(f"- **{name}** (`ERROR`): {item.get('error') or 'Unknown error'}")
+            continue
+        prof = rep.get("profile") or {}
+        loud = rep.get("loudness") or {}
+        sil_total = sum(float(s.get("duration_s") or 0.0) for s in prof.get("near_silence_spans") or [])
+        lines.append(
+            f"| {name} | {status} | "
+            f"{float(prof.get('duration_seconds') or 0.0):.2f} | "
+            f"{_fmt_num(loud.get('integrated_lufs'), '') .strip()} | "
+            f"{_fmt_num(loud.get('lra_lu'), '').strip()} | "
+            f"{_fmt_num(loud.get('true_peak_dbtp'), '').strip()} | "
+            f"{float(prof.get('rms_dbfs_median') or 0.0):.1f} | "
+            f"{int(prof.get('clipping_samples_total') or 0)} | "
+            f"{sil_total:.2f} |"
+        )
+        warnings = [f for f in rep.get("findings") or [] if f.get("severity") == "warn"]
+        for w in warnings:
+            detail_lines.append(f"- **{name}** (`WARN`): {w['message']}")
+
+    if detail_lines:
+        lines.extend(["", "## Details", *detail_lines])
+
+    lines.extend(["", "## Limitations"])
+    for lim in batch.get("limitations") or []:
+        lines.append(f"- {lim}")
     return "\n".join(lines) + "\n"

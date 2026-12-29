@@ -11,12 +11,19 @@ import tempfile
 import unittest
 
 from mixlog import (
+    BATCH_SCHEMA,
     VERSION,
     analyze,
+    analyze_batch,
+    format_batch_csv,
+    format_batch_markdown,
     format_csv,
     format_cuefold,
     format_labels,
     format_markdown,
+    format_srt,
+    format_vtt,
+    iter_media_files,
 )
 
 
@@ -77,6 +84,23 @@ class MixLogIntegrationTests(unittest.TestCase):
             "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "96k",
             str(cls.av_mp4),
         )
+
+        # 6. Nested directory layout for batch & recursive scanning
+        cls.batch_dir = cls.root / "batch"
+        cls.nested_dir = cls.batch_dir / "nested"
+        cls.nested_dir.mkdir(parents=True)
+        shutil.copy2(cls.silence_wav, cls.batch_dir / "a_take.wav")
+        shutil.copy2(cls.clip_wav, cls.nested_dir / "b_clip.wav")
+        (cls.batch_dir / "notes.txt").write_text("ignore me", encoding="utf-8")
+
+        # 7. Clean directory containing only non-clipping, near-target-loudness tones
+        cls.clean_dir = cls.root / "clean_batch"
+        cls.clean_dir.mkdir()
+        for name, freq in [("t1.wav", 440), ("t2.wav", 523)]:
+            _run_ffmpeg(
+                "-f", "lavfi", "-i", f"sine=frequency={freq}:sample_rate=48000:duration=1",
+                "-af", "volume=1.5", "-c:a", "pcm_s16le", str(cls.clean_dir / name),
+            )
 
     @classmethod
     def tearDownClass(cls) -> None:
@@ -160,25 +184,129 @@ class MixLogIntegrationTests(unittest.TestCase):
         self.assertEqual(parsed["format"], "cuefold/1")
         self.assertGreaterEqual(len(parsed["notes"]), 1)
 
-        # Cross-tool verification against CueFold v0.3.0 if present next to repo
-        cuefold_js = Path(__file__).resolve().parents[2] / "2026-12-25" / "cuefold-v030" / "cuefold.js"
+        # Cross-tool verification against CueFold v0.3.1 if present next to repo
+        cuefold_js = Path(__file__).resolve().parents[2] / "2026-12-27" / "cuefold" / "cuefold.js"
         if cuefold_js.is_file() and shutil.which("node"):
-            check = subprocess.run(
-                [
-                    "node",
-                    "-e",
-                    (
-                        "const C=require(process.argv[1]); "
-                        "const notes=C.parse(process.argv[2]); "
-                        "if(!notes.length) process.exit(1);"
-                    ),
-                    str(cuefold_js),
-                    cf_proc.stdout,
-                ],
-                capture_output=True,
-                text=True,
-            )
-            self.assertEqual(check.returncode, 0, check.stderr)
+            for fmt in ("cuefold", "srt", "vtt"):
+                out = subprocess.run(
+                    [sys.executable, "-m", "mixlog", str(self.silence_wav), "--format", fmt],
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                ).stdout
+                check = subprocess.run(
+                    [
+                        "node",
+                        "-e",
+                        (
+                            "const C=require(process.argv[1]); "
+                            "const notes=C.parse(process.argv[2]); "
+                            "if(!notes.length) process.exit(1);"
+                        ),
+                        str(cuefold_js),
+                        out,
+                    ],
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(check.returncode, 0, f"{fmt}: {check.stderr}")
+
+    def test_srt_and_vtt_marker_exports_and_empty_clean_output(self) -> None:
+        report = analyze(self.silence_wav, min_silence_s=0.5, silence_db=-50.0)
+        srt_text = format_srt(report)
+        self.assertIn("00:00:01,000 --> 00:00:02,500", srt_text)
+        self.assertIn("Near-silence", srt_text)
+
+        vtt_text = format_vtt(report)
+        self.assertTrue(vtt_text.startswith("WEBVTT\n\n"))
+        self.assertIn("00:00:01.000 --> 00:00:02.500", vtt_text)
+
+        clean_report = analyze(self.clean_dir / "t1.wav")
+        self.assertEqual(format_srt(clean_report), "")
+        self.assertEqual(format_vtt(clean_report), "WEBVTT\n")
+
+    def test_iter_media_files_filters_extensions_and_deduplicates(self) -> None:
+        non_rec = iter_media_files([self.batch_dir, self.batch_dir / "a_take.wav"], recursive=False)
+        self.assertEqual([p.name for p in non_rec], ["a_take.wav"])
+
+        rec = iter_media_files([self.batch_dir], recursive=True)
+        self.assertEqual([p.name for p in rec], ["a_take.wav", "b_clip.wav"])
+
+        with self.assertRaisesRegex(ValueError, "No matching audio/video"):
+            empty_dir = self.root / "empty_dir"
+            empty_dir.mkdir()
+            iter_media_files([empty_dir])
+
+    def test_analyze_batch_resilience_and_comparison_outputs(self) -> None:
+        # Mix valid, clipping, and video-only error in one batch
+        batch = analyze_batch(
+            [self.silence_wav, self.clip_wav, self.video_only],
+            include_windows=False,
+        )
+        self.assertEqual(batch["schema"], BATCH_SCHEMA)
+        self.assertEqual(batch["summary"]["total_files"], 3)
+        self.assertEqual(batch["summary"]["error_files"], 1)
+        self.assertGreaterEqual(batch["summary"]["warn_files"], 1)
+        self.assertGreater(batch["summary"]["total_clipping_samples"], 0)
+
+        csv_out = format_batch_csv(batch)
+        rows = csv_out.strip().splitlines()
+        self.assertEqual(len(rows), 4)  # header + 3 files
+        self.assertTrue(rows[0].startswith("file,status,duration_s,integrated_lufs"))
+        self.assertIn("error", csv_out)
+
+        md_out = format_batch_markdown(batch)
+        self.assertIn("# MixLog Batch Audio QC", md_out)
+        self.assertIn("| File | Status | Dur (s) |", md_out)
+        self.assertIn("No audio streams", md_out)
+
+    def test_cli_batch_modes_exit_codes_and_format_guards(self) -> None:
+        # Recursive batch with clipping warning exits 2 under --check and prints Markdown table
+        warn_proc = subprocess.run(
+            [
+                sys.executable, "-m", "mixlog",
+                str(self.batch_dir), "-r", "--format", "md", "--check",
+                "--target-lufs", "-18", "--lufs-tolerance", "10",
+            ],
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(warn_proc.returncode, 2, warn_proc.stderr)
+        self.assertIn("a_take.wav", warn_proc.stdout)
+        self.assertIn("b_clip.wav", warn_proc.stdout)
+        self.assertIn("QC WARN:", warn_proc.stderr)
+
+        # Clean batch under generous loudness tolerance exits 0 and emits batch CSV
+        clean_proc = subprocess.run(
+            [
+                sys.executable, "-m", "mixlog",
+                str(self.clean_dir), "--format", "csv", "--check",
+                "--target-lufs", "-16", "--lufs-tolerance", "10",
+            ],
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(clean_proc.returncode, 0, clean_proc.stderr)
+        self.assertEqual(len(clean_proc.stdout.strip().splitlines()), 3)
+
+        # Batch with a video-only file still prints JSON report and exits 1
+        err_proc = subprocess.run(
+            [sys.executable, "-m", "mixlog", str(self.av_mp4), str(self.video_only), "--format", "json"],
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(err_proc.returncode, 1)
+        data = json.loads(err_proc.stdout)
+        self.assertEqual(data["summary"]["error_files"], 1)
+
+        # Single-file-only format rejected cleanly in batch mode
+        guard_proc = subprocess.run(
+            [sys.executable, "-m", "mixlog", str(self.clean_dir), "--format", "srt"],
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(guard_proc.returncode, 1)
+        self.assertIn("requires a single file", guard_proc.stderr)
 
 
 if __name__ == "__main__":

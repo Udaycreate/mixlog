@@ -15,10 +15,28 @@ import re
 import statistics
 import subprocess
 import sys
-from typing import Any
+from typing import Any, Sequence
 
-VERSION = "0.1.0"
+VERSION = "0.2.0"
 SCHEMA = "mixlog/1"
+BATCH_SCHEMA = "mixlog/batch-1"
+MEDIA_EXTENSIONS = frozenset(
+    {
+        ".mp4",
+        ".mkv",
+        ".mov",
+        ".m4v",
+        ".webm",
+        ".avi",
+        ".wav",
+        ".mp3",
+        ".m4a",
+        ".flac",
+        ".aac",
+        ".ogg",
+        ".opus",
+    }
+)
 DEFAULT_SAMPLE_RATE = 16000
 DEFAULT_WINDOW_MS = 100
 DEFAULT_SILENCE_DB = -50.0
@@ -434,3 +452,147 @@ def analyze(
         max_true_peak=max_true_peak,
     )
     return report
+
+
+def iter_media_files(
+    paths: Sequence[str | Path],
+    *,
+    recursive: bool = False,
+    extensions: frozenset[str] = MEDIA_EXTENSIONS,
+) -> list[Path]:
+    """Expand files and directories into a deduplicated, sorted list of media paths.
+
+    Explicit file arguments are always included regardless of extension.
+    Directory scans include only files matching ``extensions`` (case-insensitive).
+    """
+    if not paths:
+        raise ValueError("Provide at least one media file or directory.")
+
+    found: list[Path] = []
+    seen: set[str] = set()
+
+    def _add(candidate: Path) -> None:
+        key = str(candidate.resolve())
+        if key not in seen:
+            seen.add(key)
+            found.append(candidate)
+
+    for raw in paths:
+        target = Path(raw)
+        if not target.exists():
+            raise FileNotFoundError(f"Input path not found: {target}")
+        if target.is_file():
+            _add(target)
+        elif target.is_dir():
+            iterator = target.rglob("*") if recursive else target.iterdir()
+            entries = sorted(
+                (p for p in iterator if p.is_file() and p.suffix.lower() in extensions),
+                key=lambda p: p.as_posix().lower(),
+            )
+            for entry in entries:
+                _add(entry)
+        else:
+            raise ValueError(f"Unsupported path type: {target}")
+
+    if not found:
+        raise ValueError("No matching audio/video files found in the provided directory.")
+    return found
+
+
+def analyze_batch(
+    paths: Sequence[str | Path],
+    *,
+    recursive: bool = False,
+    ffmpeg: str = "ffmpeg",
+    ffprobe: str = "ffprobe",
+    audio_stream: int = 0,
+    window_ms: int = DEFAULT_WINDOW_MS,
+    sample_rate: int = DEFAULT_SAMPLE_RATE,
+    silence_db: float = DEFAULT_SILENCE_DB,
+    min_silence_s: float = DEFAULT_MIN_SILENCE_S,
+    include_loudness: bool = True,
+    target_lufs: float = DEFAULT_TARGET_LUFS,
+    lufs_tolerance: float = DEFAULT_LUFS_TOLERANCE,
+    max_true_peak: float = DEFAULT_MAX_TRUE_PEAK,
+    include_windows: bool = True,
+) -> dict[str, Any]:
+    """Analyze multiple files or directories, isolating per-file errors cleanly."""
+    targets = iter_media_files(paths, recursive=recursive)
+    items: list[dict[str, Any]] = []
+    ok_files = 0
+    warn_files = 0
+    error_files = 0
+    total_duration_s = 0.0
+    total_clipping = 0
+    total_silence_s = 0.0
+
+    for target in targets:
+        try:
+            report = analyze(
+                target,
+                ffmpeg=ffmpeg,
+                ffprobe=ffprobe,
+                audio_stream=audio_stream,
+                window_ms=window_ms,
+                sample_rate=sample_rate,
+                silence_db=silence_db,
+                min_silence_s=min_silence_s,
+                include_loudness=include_loudness,
+                target_lufs=target_lufs,
+                lufs_tolerance=lufs_tolerance,
+                max_true_peak=max_true_peak,
+                include_windows=include_windows,
+            )
+            warnings = [f for f in report.get("findings", []) if f.get("severity") == "warn"]
+            status = "warn" if warnings else "ok"
+            if status == "warn":
+                warn_files += 1
+            else:
+                ok_files += 1
+            prof = report.get("profile") or {}
+            total_duration_s += float(prof.get("duration_seconds") or 0.0)
+            total_clipping += int(prof.get("clipping_samples_total") or 0)
+            total_silence_s += sum(float(s.get("duration_s") or 0.0) for s in prof.get("near_silence_spans") or [])
+            items.append(
+                {
+                    "file": target.as_posix(),
+                    "file_name": target.name,
+                    "status": status,
+                    "report": report,
+                    "error": None,
+                }
+            )
+        except Exception as exc:
+            error_files += 1
+            items.append(
+                {
+                    "file": target.as_posix(),
+                    "file_name": target.name,
+                    "status": "error",
+                    "report": None,
+                    "error": str(exc),
+                }
+            )
+
+    return {
+        "schema": BATCH_SCHEMA,
+        "generator": f"mixlog {VERSION}",
+        "targets": {
+            "target_lufs": target_lufs,
+            "lufs_tolerance": lufs_tolerance,
+            "max_true_peak_dbtp": max_true_peak,
+            "silence_threshold_dbfs": silence_db,
+            "min_silence_seconds": min_silence_s,
+        },
+        "summary": {
+            "total_files": len(items),
+            "ok_files": ok_files,
+            "warn_files": warn_files,
+            "error_files": error_files,
+            "total_duration_s": round(total_duration_s, 3),
+            "total_clipping_samples": total_clipping,
+            "total_silence_s": round(total_silence_s, 3),
+        },
+        "items": items,
+        "limitations": list(LIMITATIONS),
+    }

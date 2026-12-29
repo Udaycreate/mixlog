@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "mixlog"
-version = "0.1.0"
-description = "Model-free mixed-audio measurement and render QC CLI using FFmpeg/FFprobe, with CueFold JSON and Audacity label export."
+version = "0.2.0"
+description = "Model-free mixed-audio measurement and batch render QC CLI using FFmpeg/FFprobe, with CSV/Markdown comparison tables, SRT/WebVTT, Audacity labels, and CueFold JSON."
 readme = "README.md"
 license = { text = "MIT" }
 authors = [{ name = "Uday Pratap Singh" }]
