@@ -2,6 +2,17 @@
 
 All notable changes to MixLog are documented here.
 
+## [0.2.0] — 2026-12-29
+
+### Added
+- **Batch folder & multi-file QC (`analyze_batch`, `iter_media_files`):** Pass multiple files or directories (with `-r` / `--recursive`) to scan renders or raw takes together. Deduplicates paths, filters known audio/video extensions inside directories, and isolates per-file errors (e.g., video-only clips) without aborting the batch.
+- **Batch comparison outputs:** Added `mixlog/batch-1` JSON schema, side-by-side Markdown comparison table (`--format md`), and one-row-per-file summary CSV (`--format csv`).
+- **Subtitle QC marker exports (`--format srt` and `--format vtt`):** Export near-silence spans and clipping events as SRT or WebVTT sidecar tracks (verified directly against CueFold v0.3.1's `cuefold.js` parser).
+- Expanded synthetic FFmpeg integration tests from 6 to 10 tests covering recursive batching, error resilience, batch CSV/MD/JSON, subtitle exports, empty clean output, format guards, and exit codes (`0`/`1`/`2`).
+
+### Preserved
+- Full backward compatibility with `v0.1.0` single-file CLI flags, `mixlog/1` JSON, per-window single-file CSV, Audacity labels, and CueFold `cuefold/1` JSON.
+
 ## [0.1.0] — 2026-12-26
 
 ### Added
