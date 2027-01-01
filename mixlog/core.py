@@ -12,12 +12,13 @@ import json
 import math
 from pathlib import Path
 import re
+import shlex
 import statistics
 import subprocess
 import sys
 from typing import Any, Sequence
 
-VERSION = "0.2.0"
+VERSION = "0.3.0"
 SCHEMA = "mixlog/1"
 BATCH_SCHEMA = "mixlog/batch-1"
 MEDIA_EXTENSIONS = frozenset(
@@ -44,6 +45,9 @@ DEFAULT_MIN_SILENCE_S = 0.5
 DEFAULT_TARGET_LUFS = -16.0
 DEFAULT_LUFS_TOLERANCE = 2.0
 DEFAULT_MAX_TRUE_PEAK = -1.0
+DEFAULT_TARGET_LRA = 11.0
+DEFAULT_KEEP_PAD_S = 0.10
+DEFAULT_MIN_KEEP_S = 0.25
 FULL_SCALE_THRESHOLD = 32766
 
 LIMITATIONS = [
@@ -128,6 +132,7 @@ def probe_media(path: Path, ffprobe: str = "ffprobe", audio_stream: int = 0) -> 
         "sample_rate_hz": int(selected["sample_rate"]) if selected.get("sample_rate") else None,
         "channels": int(selected["channels"]) if selected.get("channels") is not None else None,
         "channel_layout": selected.get("channel_layout"),
+        "has_video": any(s.get("codec_type") == "video" for s in streams),
     }
 
 
@@ -339,6 +344,214 @@ def measure_loudness(
     }
 
 
+def build_keep_segments(
+    duration_s: float,
+    silence_spans: Sequence[dict[str, Any]],
+    *,
+    pad_s: float = DEFAULT_KEEP_PAD_S,
+    min_keep_s: float = DEFAULT_MIN_KEEP_S,
+) -> list[dict[str, Any]]:
+    """Invert near-silence spans into padded non-silence segments for LosslessCut / CueFold."""
+    if duration_s < 0:
+        raise ValueError("duration_s must be non-negative.")
+    if pad_s < 0:
+        raise ValueError("pad_s must be non-negative.")
+    if min_keep_s < 0:
+        raise ValueError("min_keep_s must be non-negative.")
+    if duration_s == 0:
+        return []
+
+    clamped_silence: list[tuple[float, float]] = []
+    for span in silence_spans:
+        start = max(0.0, min(duration_s, float(span["start_s"])))
+        end = max(0.0, min(duration_s, float(span["end_s"])))
+        if end > start:
+            clamped_silence.append((start, end))
+    clamped_silence.sort()
+
+    merged_silence: list[tuple[float, float]] = []
+    for start, end in clamped_silence:
+        if merged_silence and start <= merged_silence[-1][1] + 1e-4:
+            merged_silence[-1] = (merged_silence[-1][0], max(merged_silence[-1][1], end))
+        else:
+            merged_silence.append((start, end))
+
+    raw_keep: list[tuple[float, float]] = []
+    cursor = 0.0
+    for s_start, s_end in merged_silence:
+        if s_start > cursor + 1e-6:
+            raw_keep.append((cursor, s_start))
+        cursor = max(cursor, s_end)
+    if duration_s > cursor + 1e-6:
+        raw_keep.append((cursor, duration_s))
+
+    padded: list[tuple[float, float]] = []
+    for k_start, k_end in raw_keep:
+        ps = max(0.0, k_start - pad_s)
+        pe = min(duration_s, k_end + pad_s)
+        if padded and ps <= padded[-1][1] + 1e-4:
+            padded[-1] = (padded[-1][0], max(padded[-1][1], pe))
+        else:
+            padded.append((ps, pe))
+
+    segments: list[dict[str, Any]] = []
+    for start, end in padded:
+        if (end - start) + 1e-6 < min_keep_s:
+            continue
+        r_start = round(start, 3)
+        r_end = round(end, 3)
+        if r_end <= r_start:
+            continue
+        idx = len(segments) + 1
+        segments.append(
+            {
+                "index": idx,
+                "start_s": r_start,
+                "end_s": r_end,
+                "duration_s": round(r_end - r_start, 3),
+                "name": f"Keep {idx}",
+            }
+        )
+    return segments
+
+
+def _audio_codec_args(ext: str) -> list[str]:
+    lower = ext.lower()
+    if lower == ".wav":
+        return ["-c:a", "pcm_s16le"]
+    if lower == ".flac":
+        return ["-c:a", "flac"]
+    if lower == ".mp3":
+        return ["-c:a", "libmp3lame", "-q:a", "2"]
+    if lower in {".opus", ".ogg", ".webm"}:
+        return ["-c:a", "libopus", "-b:a", "128k"]
+    return ["-c:a", "aac", "-b:a", "192k"]
+
+
+def measure_loudnorm_plan(
+    path: Path,
+    *,
+    ffmpeg: str = "ffmpeg",
+    audio_stream: int = 0,
+    target_lufs: float = DEFAULT_TARGET_LUFS,
+    max_true_peak: float = DEFAULT_MAX_TRUE_PEAK,
+    target_lra: float = DEFAULT_TARGET_LRA,
+    sample_rate_hz: int | None = None,
+    has_video: bool = True,
+    audio_stream_count: int = 1,
+) -> dict[str, Any]:
+    """Run FFmpeg loudnorm pass 1 and generate a safe copy-paste pass-2 command."""
+    if not (-70.0 <= target_lufs <= -5.0):
+        raise ValueError("target_lufs must be between -70.0 and -5.0 LUFS for loudnorm.")
+    if not (-9.0 <= max_true_peak <= 0.0):
+        raise ValueError("max_true_peak must be between -9.0 and 0.0 dBTP for loudnorm.")
+    if not (1.0 <= target_lra <= 50.0):
+        raise ValueError("target_lra must be between 1.0 and 50.0 LU for loudnorm.")
+
+    pass1_filter = f"loudnorm=I={target_lufs:g}:TP={max_true_peak:g}:LRA={target_lra:g}:print_format=json"
+    cmd = [
+        ffmpeg,
+        "-nostdin",
+        "-hide_banner",
+        "-i",
+        str(path),
+        "-map",
+        f"0:a:{audio_stream}",
+        "-vn",
+        "-af",
+        pass1_filter,
+        "-f",
+        "null",
+        "-",
+    ]
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, errors="replace", check=False)
+    except FileNotFoundError as exc:
+        raise RuntimeError(f"ffmpeg not found ({ffmpeg}). Install FFmpeg and ensure it is on PATH.") from exc
+    if proc.returncode != 0:
+        raise RuntimeError(f"ffmpeg loudnorm pass 1 failed ({proc.returncode}): {proc.stderr.strip()[-1000:]}")
+
+    matches = re.findall(r"\{[^{}]*\"input_i\"[^{}]*\}", proc.stderr, re.S)
+    if not matches:
+        raise RuntimeError("Could not parse loudnorm JSON measurement from FFmpeg output.")
+    raw = json.loads(matches[-1])
+
+    measured = {
+        "input_i": _parse_float(str(raw.get("input_i", ""))),
+        "input_tp": _parse_float(str(raw.get("input_tp", ""))),
+        "input_lra": _parse_float(str(raw.get("input_lra", ""))),
+        "input_thresh": _parse_float(str(raw.get("input_thresh", ""))),
+        "output_i": _parse_float(str(raw.get("output_i", ""))),
+        "output_tp": _parse_float(str(raw.get("output_tp", ""))),
+        "output_lra": _parse_float(str(raw.get("output_lra", ""))),
+        "output_thresh": _parse_float(str(raw.get("output_thresh", ""))),
+        "target_offset": _parse_float(str(raw.get("target_offset", ""))),
+    }
+    norm_type = str(raw.get("normalization_type") or "").strip().lower() or None
+    target = {
+        "integrated_lufs": target_lufs,
+        "max_true_peak_dbtp": max_true_peak,
+        "lra_lu": target_lra,
+    }
+    required = ("input_i", "input_tp", "input_lra", "input_thresh", "target_offset")
+    if any(measured[k] is None for k in required):
+        return {
+            "available": False,
+            "reason": "Source audio is silent or returned non-finite loudness values; cannot generate a loudnorm pass-2 command.",
+            "target": target,
+            "measured": measured,
+            "normalization_type": norm_type,
+            "filter": None,
+            "output_file": None,
+            "command_args": None,
+            "command": None,
+            "notes": [],
+        }
+
+    pass2_filter = (
+        f"loudnorm=I={target_lufs:g}:TP={max_true_peak:g}:LRA={target_lra:g}"
+        f":measured_I={measured['input_i']:.2f}"
+        f":measured_TP={measured['input_tp']:.2f}"
+        f":measured_LRA={measured['input_lra']:.2f}"
+        f":measured_thresh={measured['input_thresh']:.2f}"
+        f":offset={measured['target_offset']:.2f}"
+        f":linear=true:print_format=summary"
+    )
+    output_name = f"{path.stem}_normalized{path.suffix}"
+    out_rate = int(sample_rate_hz) if sample_rate_hz and sample_rate_hz >= 8000 else 48000
+    args = [ffmpeg, "-n", "-i", path.name]
+    if has_video:
+        args.extend(["-map", "0:v?", "-c:v", "copy"])
+    args.extend(["-map", f"0:a:{audio_stream}", "-af", pass2_filter, "-ar", str(out_rate)])
+    args.extend(_audio_codec_args(path.suffix))
+    if path.suffix.lower() in {".mp4", ".mov", ".m4v", ".m4a"}:
+        args.extend(["-movflags", "+faststart"])
+    args.append(output_name)
+
+    notes: list[str] = [
+        "Pass-2 command writes to a new file (-n) and leaves the original recording untouched.",
+        f"Explicit -ar {out_rate} avoids FFmpeg loudnorm's default 192 kHz output resampling.",
+    ]
+    if norm_type == "dynamic":
+        notes.append("FFmpeg predicted dynamic normalization (headroom/true-peak constraint prevented pure linear gain).")
+    if audio_stream_count > 1:
+        notes.append(f"Source has {audio_stream_count} audio streams; generated command maps only 0:a:{audio_stream}.")
+
+    return {
+        "available": True,
+        "reason": None,
+        "target": target,
+        "measured": measured,
+        "normalization_type": norm_type,
+        "filter": pass2_filter,
+        "output_file": output_name,
+        "output_sample_rate_hz": out_rate,
+        "command_args": args,
+        "command": shlex.join(args),
+        "notes": notes,
+    }
+
+
 def check_thresholds(
     report: dict[str, Any],
     target_lufs: float = DEFAULT_TARGET_LUFS,
@@ -408,9 +621,11 @@ def analyze(
     silence_db: float = DEFAULT_SILENCE_DB,
     min_silence_s: float = DEFAULT_MIN_SILENCE_S,
     include_loudness: bool = True,
+    include_loudnorm_plan: bool = False,
     target_lufs: float = DEFAULT_TARGET_LUFS,
     lufs_tolerance: float = DEFAULT_LUFS_TOLERANCE,
     max_true_peak: float = DEFAULT_MAX_TRUE_PEAK,
+    target_lra: float = DEFAULT_TARGET_LRA,
     include_windows: bool = True,
 ) -> dict[str, Any]:
     """Run full model-free mixed-audio analysis and return a mixlog/1 report dict."""
@@ -430,6 +645,21 @@ def analyze(
         min_silence_s=min_silence_s,
     )
     loudness = measure_loudness(media_path, ffmpeg=ffmpeg, audio_stream=audio_stream) if include_loudness else None
+    loudnorm_plan = (
+        measure_loudnorm_plan(
+            media_path,
+            ffmpeg=ffmpeg,
+            audio_stream=audio_stream,
+            target_lufs=target_lufs,
+            max_true_peak=max_true_peak,
+            target_lra=target_lra,
+            sample_rate_hz=media.get("sample_rate_hz"),
+            has_video=bool(media.get("has_video", False)),
+            audio_stream_count=int(media.get("audio_stream_count") or 1),
+        )
+        if include_loudnorm_plan
+        else None
+    )
 
     if not include_windows:
         profile = {k: v for k, v in profile.items() if k != "windows"}
@@ -445,6 +675,8 @@ def analyze(
         "profile": profile,
         "limitations": list(LIMITATIONS),
     }
+    if loudnorm_plan is not None:
+        report["loudnorm_plan"] = loudnorm_plan
     report["findings"] = check_thresholds(
         report,
         target_lufs=target_lufs,
@@ -511,9 +743,11 @@ def analyze_batch(
     silence_db: float = DEFAULT_SILENCE_DB,
     min_silence_s: float = DEFAULT_MIN_SILENCE_S,
     include_loudness: bool = True,
+    include_loudnorm_plan: bool = False,
     target_lufs: float = DEFAULT_TARGET_LUFS,
     lufs_tolerance: float = DEFAULT_LUFS_TOLERANCE,
     max_true_peak: float = DEFAULT_MAX_TRUE_PEAK,
+    target_lra: float = DEFAULT_TARGET_LRA,
     include_windows: bool = True,
 ) -> dict[str, Any]:
     """Analyze multiple files or directories, isolating per-file errors cleanly."""

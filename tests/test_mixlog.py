@@ -15,11 +15,14 @@ from mixlog import (
     VERSION,
     analyze,
     analyze_batch,
+    build_keep_segments,
     format_batch_csv,
     format_batch_markdown,
     format_csv,
     format_cuefold,
+    format_keeplist,
     format_labels,
+    format_loudnorm_plan,
     format_markdown,
     format_srt,
     format_vtt,
@@ -307,6 +310,150 @@ class MixLogIntegrationTests(unittest.TestCase):
         )
         self.assertEqual(guard_proc.returncode, 1)
         self.assertIn("requires a single file", guard_proc.stderr)
+
+        for single_fmt in ("keeplist", "loudnorm"):
+            gp = subprocess.run(
+                [sys.executable, "-m", "mixlog", str(self.clean_dir), "--format", single_fmt],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(gp.returncode, 1)
+            self.assertIn("requires a single file", gp.stderr)
+
+    def test_build_keep_segments_padding_merge_and_min_keep(self) -> None:
+        # Adjacent silence spans merge, padding clamps to [0, duration], tiny blip dropped
+        spans = [
+            {"start_s": 1.0, "end_s": 2.0},
+            {"start_s": 2.05, "end_s": 2.1},  # tiny 0.05s blip -> dropped with pad=0 & min_keep=0.25
+            {"start_s": 2.1, "end_s": 3.5},
+        ]
+        segs = build_keep_segments(5.0, spans, pad_s=0.0, min_keep_s=0.25)
+        self.assertEqual(len(segs), 2)
+        self.assertEqual((segs[0]["start_s"], segs[0]["end_s"]), (0.0, 1.0))
+        self.assertEqual((segs[1]["start_s"], segs[1]["end_s"]), (3.5, 5.0))
+
+        # Large padding merges overlapping kept segments cleanly
+        merged = build_keep_segments(4.0, [{"start_s": 1.5, "end_s": 2.0}], pad_s=0.4, min_keep_s=0.2)
+        self.assertEqual(len(merged), 1)
+        self.assertEqual((merged[0]["start_s"], merged[0]["end_s"]), (0.0, 4.0))
+
+        # Full-duration silence yields empty keep list
+        self.assertEqual(build_keep_segments(2.0, [{"start_s": 0.0, "end_s": 2.0}], pad_s=0.1), [])
+
+    def test_keeplist_csv_export_and_cuefold_keep_roundtrip(self) -> None:
+        proc = subprocess.run(
+            [
+                sys.executable, "-m", "mixlog",
+                str(self.silence_wav), "--format", "keeplist", "--keep-pad", "0.05", "--min-keep", "0.25",
+            ],
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        rows = proc.stdout.strip().splitlines()
+        self.assertEqual(rows[0], "start,end,name")
+        self.assertEqual(len(rows), 3)  # header + 2 kept segments around the 1.5s silence
+
+        # Pure silence yields header only
+        silent_report = analyze(self.pure_silence)
+        self.assertEqual(format_keeplist(silent_report).strip(), "start,end,name")
+
+        # Cross-tool verification against real CueFold parseKeepList & cli.js --keep
+        cuefold_dir = Path(__file__).resolve().parents[2] / "2026-12-27" / "cuefold"
+        cuefold_cli = cuefold_dir / "cli.js"
+        cuefold_js = cuefold_dir / "cuefold.js"
+        if cuefold_cli.is_file() and cuefold_js.is_file() and shutil.which("node"):
+            keep_file = self.root / "mixlog_keep.csv"
+            keep_file.write_text(proc.stdout, encoding="utf-8")
+            srt_file = self.root / "sample.srt"
+            srt_file.write_text(
+                "1\n00:00:00,100 --> 00:00:00,900\nFirst line\n\n"
+                "2\n00:00:01,200 --> 00:00:02,000\nSilent gap cue\n\n"
+                "3\n00:00:02,600 --> 00:00:03,400\nSecond line\n",
+                encoding="utf-8",
+            )
+            cf_out = subprocess.run(
+                ["node", str(cuefold_cli), str(srt_file), "--keep", str(keep_file), "--format", "vtt"],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(cf_out.returncode, 0, cf_out.stderr)
+            self.assertIn("First line", cf_out.stdout)
+            self.assertNotIn("Silent gap cue", cf_out.stdout)
+            self.assertIn("Second line", cf_out.stdout)
+
+    def test_loudnorm_plan_executes_real_pass2_and_handles_silence(self) -> None:
+        # 1. Measure quiet MP4 and verify the generated command actually hits target loudness
+        proc = subprocess.run(
+            [
+                sys.executable, "-m", "mixlog",
+                str(self.av_mp4), "--loudnorm-plan", "--target-lufs", "-16", "--max-true-peak", "-1.0",
+            ],
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        data = json.loads(proc.stdout)
+        plan = data["loudnorm_plan"]
+        self.assertTrue(plan["available"])
+        self.assertEqual(plan["output_file"], "sample_av_normalized.mp4")
+        self.assertIn("-ar", plan["command_args"])
+        self.assertIn("48000", plan["command_args"])
+        self.assertIn("-c:v", plan["command_args"])
+        self.assertIn("copy", plan["command_args"])
+        self.assertNotIn(str(self.root), plan["command"])  # no local dir paths leaked
+
+        # Actually execute the generated pass-2 command inside the temp directory
+        work_dir = self.root / "ln_exec"
+        work_dir.mkdir()
+        shutil.copy2(self.av_mp4, work_dir / self.av_mp4.name)
+        exec_proc = subprocess.run(plan["command_args"], cwd=work_dir, capture_output=True, text=True)
+        self.assertEqual(exec_proc.returncode, 0, exec_proc.stderr)
+        norm_file = work_dir / plan["output_file"]
+        self.assertTrue(norm_file.is_file())
+        after = analyze(norm_file, target_lufs=-16.0, lufs_tolerance=1.5, max_true_peak=-1.0)
+        self.assertAlmostEqual(after["loudness"]["integrated_lufs"], -16.0, delta=1.5)
+        self.assertLessEqual(after["loudness"]["true_peak_dbtp"], -1.0)
+        self.assertEqual(after["source"]["sample_rate_hz"], 48000)
+
+        # 2. Markdown standalone format renders copy-paste shell block
+        md_proc = subprocess.run(
+            [sys.executable, "-m", "mixlog", str(self.av_mp4), "--format", "loudnorm"],
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(md_proc.returncode, 0, md_proc.stderr)
+        self.assertIn("# MixLog Loudnorm Plan", md_proc.stdout)
+        self.assertIn("loudnorm=I=-16", md_proc.stdout)
+
+        # 3. Markdown report embeds loudnorm section when --loudnorm-plan is passed
+        md_rep = format_markdown(data)
+        self.assertIn("## Two-Pass Loudnorm Plan", md_rep)
+        self.assertIn("## Limitations", md_rep)
+
+        # 4. Pure silence reports available=False cleanly without NaN/Inf
+        silent_proc = subprocess.run(
+            [sys.executable, "-m", "mixlog", str(self.pure_silence), "--loudnorm-plan"],
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(silent_proc.returncode, 0, silent_proc.stderr)
+        silent_data = json.loads(silent_proc.stdout)
+        self.assertFalse(silent_data["loudnorm_plan"]["available"])
+        json.dumps(silent_data, allow_nan=False)
+
+        silent_md = subprocess.run(
+            [sys.executable, "-m", "mixlog", str(self.pure_silence), "--format", "loudnorm"],
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(silent_md.returncode, 0)
+        self.assertIn("Unavailable", silent_md.stdout)
+        self.assertIn("silent or non-finite", silent_md.stderr)
+
+        # 5. Missing loudnorm_plan raises clear error in formatter
+        with self.assertRaisesRegex(ValueError, "loudnorm_plan"):
+            format_loudnorm_plan(analyze(self.av_mp4, include_loudnorm_plan=False))
 
 
 if __name__ == "__main__":

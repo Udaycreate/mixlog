@@ -8,11 +8,14 @@ import sys
 from typing import Sequence
 
 from .core import (
+    DEFAULT_KEEP_PAD_S,
     DEFAULT_LUFS_TOLERANCE,
     DEFAULT_MAX_TRUE_PEAK,
+    DEFAULT_MIN_KEEP_S,
     DEFAULT_MIN_SILENCE_S,
     DEFAULT_SAMPLE_RATE,
     DEFAULT_SILENCE_DB,
+    DEFAULT_TARGET_LRA,
     DEFAULT_TARGET_LUFS,
     DEFAULT_WINDOW_MS,
     VERSION,
@@ -25,13 +28,15 @@ from .formatters import (
     format_csv,
     format_cuefold,
     format_json,
+    format_keeplist,
     format_labels,
+    format_loudnorm_plan,
     format_markdown,
     format_srt,
     format_vtt,
 )
 
-SINGLE_ONLY_FORMATS = frozenset({"labels", "cuefold", "srt", "vtt"})
+SINGLE_ONLY_FORMATS = frozenset({"labels", "cuefold", "srt", "vtt", "keeplist", "loudnorm"})
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -39,7 +44,8 @@ def build_parser() -> argparse.ArgumentParser:
         prog="mixlog",
         description=(
             "Fast, model-free mixed-audio measurement and batch render QC using FFmpeg/FFprobe. "
-            "Exports JSON, CSV, Markdown, Audacity labels, SRT, WebVTT, and CueFold cuefold/1 JSON."
+            "Exports JSON, CSV, Markdown, Audacity labels, SRT, WebVTT, CueFold JSON, "
+            "LosslessCut/CueFold keep-list CSV, and two-pass FFmpeg loudnorm plans."
         ),
     )
     parser.add_argument(
@@ -55,7 +61,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--format",
-        choices=["json", "csv", "md", "labels", "cuefold", "srt", "vtt"],
+        choices=["json", "csv", "md", "labels", "cuefold", "srt", "vtt", "keeplist", "loudnorm"],
         default="json",
         help="Output format (default: json). Batch mode supports json, csv, and md.",
     )
@@ -85,10 +91,22 @@ def build_parser() -> argparse.ArgumentParser:
         help=f"Minimum near-silence span duration in seconds (default: {DEFAULT_MIN_SILENCE_S}).",
     )
     parser.add_argument(
+        "--keep-pad",
+        type=float,
+        default=DEFAULT_KEEP_PAD_S,
+        help=f"Padding in seconds kept around non-silence segments for --format keeplist (default: {DEFAULT_KEEP_PAD_S}).",
+    )
+    parser.add_argument(
+        "--min-keep",
+        type=float,
+        default=DEFAULT_MIN_KEEP_S,
+        help=f"Minimum kept segment duration in seconds for --format keeplist (default: {DEFAULT_MIN_KEEP_S}).",
+    )
+    parser.add_argument(
         "--target-lufs",
         type=float,
         default=DEFAULT_TARGET_LUFS,
-        help=f"Target integrated loudness in LUFS for --check (default: {DEFAULT_TARGET_LUFS}).",
+        help=f"Target integrated loudness in LUFS for --check / loudnorm (default: {DEFAULT_TARGET_LUFS}).",
     )
     parser.add_argument(
         "--lufs-tolerance",
@@ -100,7 +118,18 @@ def build_parser() -> argparse.ArgumentParser:
         "--max-true-peak",
         type=float,
         default=DEFAULT_MAX_TRUE_PEAK,
-        help=f"Max true peak in dBTP for --check (default: {DEFAULT_MAX_TRUE_PEAK}).",
+        help=f"Max true peak in dBTP for --check / loudnorm (default: {DEFAULT_MAX_TRUE_PEAK}).",
+    )
+    parser.add_argument(
+        "--target-lra",
+        type=float,
+        default=DEFAULT_TARGET_LRA,
+        help=f"Target loudness range (LRA) in LU for loudnorm planning (default: {DEFAULT_TARGET_LRA}).",
+    )
+    parser.add_argument(
+        "--loudnorm-plan",
+        action="store_true",
+        help="Run FFmpeg loudnorm pass 1 and include a safe pass-2 command in JSON/Markdown output.",
     )
     parser.add_argument(
         "--no-loudness",
@@ -181,7 +210,12 @@ def main(argv: Sequence[str] | None = None) -> int:
                 return 2
             return 0
 
-        report = analyze(args.paths[0], **common_kwargs)
+        report = analyze(
+            args.paths[0],
+            include_loudnorm_plan=(args.loudnorm_plan or args.format == "loudnorm"),
+            target_lra=args.target_lra,
+            **common_kwargs,
+        )
         if args.format == "json":
             output = format_json(report)
         elif args.format == "csv":
@@ -196,6 +230,12 @@ def main(argv: Sequence[str] | None = None) -> int:
             output = format_srt(report)
         elif args.format == "vtt":
             output = format_vtt(report)
+        elif args.format == "keeplist":
+            output = format_keeplist(report, pad_s=args.keep_pad, min_keep_s=args.min_keep)
+        elif args.format == "loudnorm":
+            output = format_loudnorm_plan(report)
+            if not (report.get("loudnorm_plan") or {}).get("available"):
+                print("mixlog: source audio is silent or non-finite; no loudnorm command emitted.", file=sys.stderr)
         else:
             raise ValueError(f"Unsupported format: {args.format}")
     except Exception as exc:

@@ -7,6 +7,8 @@ import io
 import json
 from typing import Any
 
+from .core import DEFAULT_KEEP_PAD_S, DEFAULT_MIN_KEEP_S, build_keep_segments
+
 
 def format_json(report: dict[str, Any]) -> str:
     return json.dumps(report, indent=2) + "\n"
@@ -113,6 +115,73 @@ def format_cuefold(report: dict[str, Any]) -> str:
     return json.dumps(payload, indent=2) + "\n"
 
 
+def format_keeplist(
+    report: dict[str, Any],
+    *,
+    pad_s: float = DEFAULT_KEEP_PAD_S,
+    min_keep_s: float = DEFAULT_MIN_KEEP_S,
+) -> str:
+    """Export non-silence kept segments as LosslessCut / CueFold compatible CSV."""
+    prof = report.get("profile") or {}
+    duration_s = float(prof.get("duration_seconds") or 0.0)
+    silences = prof.get("near_silence_spans") or []
+    segments = build_keep_segments(duration_s, silences, pad_s=pad_s, min_keep_s=min_keep_s)
+    buf = io.StringIO()
+    writer = csv.writer(buf, lineterminator="\n")
+    writer.writerow(["start", "end", "name"])
+    for seg in segments:
+        writer.writerow([f"{seg['start_s']:.3f}", f"{seg['end_s']:.3f}", seg["name"]])
+    return buf.getvalue()
+
+
+def _format_loudnorm_lines(plan: dict[str, Any]) -> list[str]:
+    target = plan.get("target") or {}
+    lines = [
+        "## Two-Pass Loudnorm Plan",
+        "",
+        (
+            f"- **Target:** `{target.get('integrated_lufs', '?')} LUFS` · "
+            f"TP `{target.get('max_true_peak_dbtp', '?')} dBTP` · "
+            f"LRA `{target.get('lra_lu', '?')} LU`"
+        ),
+    ]
+    if not plan.get("available"):
+        lines.append(f"- **Status:** Unavailable — {plan.get('reason') or 'non-finite loudness values.'}")
+        return lines
+    measured = plan.get("measured") or {}
+    lines.extend(
+        [
+            f"- **Mode predicted by pass 1:** `{plan.get('normalization_type') or 'unknown'}`",
+            (
+                f"- **Measured:** I `{measured.get('input_i')} LUFS` · "
+                f"TP `{measured.get('input_tp')} dBTP` · "
+                f"LRA `{measured.get('input_lra')} LU` · "
+                f"Thresh `{measured.get('input_thresh')} LUFS` · "
+                f"Offset `{measured.get('target_offset')}`"
+            ),
+            f"- **Suggested output file:** `{plan.get('output_file')}` (never overwrites original)",
+            "",
+            "```sh",
+            str(plan.get("command") or ""),
+            "```",
+        ]
+    )
+    for note in plan.get("notes") or []:
+        lines.append(f"- {note}")
+    return lines
+
+
+def format_loudnorm_plan(report: dict[str, Any]) -> str:
+    """Format a standalone two-pass FFmpeg loudnorm plan as Markdown."""
+    plan = report.get("loudnorm_plan")
+    if plan is None:
+        raise ValueError("Report does not include loudnorm_plan (pass include_loudnorm_plan=True).")
+    src = report.get("source") or {}
+    lines = [f"# MixLog Loudnorm Plan — {src.get('file_name', 'unknown')}", ""]
+    lines.extend(_format_loudnorm_lines(plan))
+    return "\n".join(lines) + "\n"
+
+
 def _fmt_num(val: float | None, unit: str) -> str:
     return f"{val:.1f} {unit}" if val is not None else "n/a"
 
@@ -174,6 +243,10 @@ def format_markdown(report: dict[str, Any]) -> str:
         )
         for c in clips:
             lines.append(f"| {c['start_s']:.3f} | {c['end_s']:.3f} | {c['clipping_samples']} |")
+
+    loudnorm_plan = report.get("loudnorm_plan")
+    if loudnorm_plan is not None:
+        lines.extend(["", *_format_loudnorm_lines(loudnorm_plan)])
 
     lines.extend(["", "## Limitations"])
     for item in report.get("limitations") or []:
