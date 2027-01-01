@@ -2,7 +2,7 @@
 
 Fast, model-free mixed-audio measurement and **batch render QC CLI** powered by **FFmpeg** and **FFprobe** — with zero Python dependencies.
 
-MixLog inspects single recordings or whole folders of renders (read-only), records SHA-256 digests, profiles RMS/peak levels, detects clipping and near-silence spans, measures EBU R128 loudness (`LUFS` / `LRA` / `dBTP`), and exports findings as **JSON**, **CSV**, **Markdown comparison tables**, **SRT**, **WebVTT**, **Audacity labels**, or **[CueFold](https://github.com/Udaycreate/cuefold) `cuefold/1` JSON**.
+MixLog inspects single recordings or whole folders of renders (read-only), records SHA-256 digests, profiles RMS/peak levels, detects clipping and near-silence spans, measures EBU R128 loudness (`LUFS` / `LRA` / `dBTP`), and exports findings as **JSON**, **CSV**, **Markdown comparison tables**, **SRT**, **WebVTT**, **Audacity labels**, **[CueFold](https://github.com/Udaycreate/cuefold) `cuefold/1` JSON**, **LosslessCut/CueFold keep-list CSV**, or **two-pass FFmpeg `loudnorm` plans**.
 
 ## Why MixLog exists
 
@@ -52,7 +52,20 @@ mixlog render.mp4 --format cuefold > audio-markers.json
 
 # Pipe directly into CueFold v0.3.1 to export Resolve marker EDL
 node ../cuefold/cli.js audio-markers.json --format edl --fps 30 > markers.edl
+
+# Export non-silence kept segments as LosslessCut / CueFold CSV (default pad 0.10 s, min keep 0.25 s)
+mixlog render.mp4 --format keeplist --keep-pad 0.10 --min-keep 0.25 > keep.csv
+node ../cuefold/cli.js captions.srt --keep keep.csv --format vtt > synced.vtt
+
+# Measure FFmpeg loudnorm pass 1 and print a safe copy-paste pass-2 command (never modifies original)
+mixlog render.mp4 --format loudnorm --target-lufs -16 --max-true-peak -1.0 --target-lra 11
+mixlog render.mp4 --loudnorm-plan --format json > report_with_loudnorm.json
 ```
+
+## What's new in v0.3.0
+
+- **Non-silence keep-list CSV (`--format keeplist`):** Inverts detected near-silence spans into padded kept segments (`start,end,name` CSV) with `--keep-pad` (default `0.10 s`) and `--min-keep` (default `0.25 s`), ready to load directly into **LosslessCut** or **CueFold `--keep`**.
+- **Two-pass FFmpeg `loudnorm` planning (`--format loudnorm` / `--loudnorm-plan`):** Runs FFmpeg's real `loudnorm=print_format=json` pass 1, returns structured measurements (`input_i`, `input_tp`, `input_lra`, `input_thresh`, `target_offset`, `normalization_type`), and emits a safe `-n` copy-paste pass-2 command (writing `<stem>_normalized<ext>`, keeping `-c:v copy` for video, setting explicit `-ar` to avoid 192 kHz resampling, and flagging `dynamic` mode or silent inputs honestly).
 
 ## Batch folder & comparison workflows (v0.2.0)
 
@@ -119,7 +132,7 @@ Batch `--format md`:
 Part of a small set of offline creator tools:
 
 - **[TakeSift](https://github.com/Udaycreate/takesift)** — match scripts to repeated takes across multiple recordings.
-- **[CueFold](https://github.com/Udaycreate/cuefold)** — retime review notes and subtitles after cuts (directly consumes `mixlog --format cuefold`, `srt`, and `vtt`).
+- **[CueFold](https://github.com/Udaycreate/cuefold)** — retime review notes and subtitles after cuts (directly consumes `mixlog --format cuefold`, `srt`, `vtt`, and `keeplist` CSV).
 - **MixLog** — inspect mixed-audio levels, loudness, clipping, and near-silence spans across single files or folders with SHA-256 provenance.
 
 ## Honest limitations
@@ -128,11 +141,13 @@ Part of a small set of offline creator tools:
 - **Technical thresholds, not taste:** A loud spike may be narration or any other sound, and a `-50 dBFS` near-silence span is a technical rule — not a listener judgment.
 - **Read-only:** MixLog never modifies, normalizes, or re-encodes your source files.
 - **Downmixed PCM profile:** Per-window RMS, peak, and clipping counts are measured on a declared mono `s16le` decode (`16 kHz` default). True peak and integrated LUFS come from FFmpeg's `ebur128=peak=true` filter on the original stream layout.
-- **Single-file marker formats:** `--format labels`, `cuefold`, `srt`, and `vtt` apply to single-file inputs; batch scans support `json`, `csv`, and `md`.
+- **Single-file formats:** `--format labels`, `cuefold`, `srt`, `vtt`, `keeplist`, and `loudnorm` apply to single-file inputs; batch scans support `json`, `csv`, and `md`.
+- **Keep-list cuts are audio-level only:** `--format keeplist` splits strictly on mixed-audio RMS thresholds — review padded joins before exporting final cuts, especially for music, breaths, or quiet speech.
+- **Loudnorm command is advisory:** MixLog never executes the pass-2 command or modifies your original file; the suggested command writes to `<stem>_normalized<ext>` using `-n` (no overwrite). When a source has multiple audio streams, it maps only the selected `-map 0:a:<index>` stream.
 
 ## Testing
 
-The test suite generates its own small synthetic FFmpeg fixtures in a temporary directory and checks silence/clipping detection, pure-silence `ebur128` handling, recursive batch scanning, per-file error isolation, CSV/Markdown/JSON comparison tables, SRT/WebVTT exports, CLI exit codes, and CueFold v0.3.1 compatibility:
+The test suite generates its own small synthetic FFmpeg fixtures in a temporary directory and checks silence/clipping detection, pure-silence `ebur128` handling, non-silence keep-list CSV inversion/padding/CueFold round-trip, real end-to-end two-pass `loudnorm` execution, recursive batch scanning, per-file error isolation, CSV/Markdown/JSON comparison tables, SRT/WebVTT exports, CLI exit codes, and CueFold v0.3.1 compatibility:
 
 ```sh
 python -m unittest discover -s tests -v

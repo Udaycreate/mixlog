@@ -2,6 +2,17 @@
 
 All notable changes to MixLog are documented here.
 
+## [0.3.0] — 2027-01-01
+
+### Added
+- **Non-silence keep-list CSV export (`build_keep_segments`, `format_keeplist`, `--format keeplist`):** Inverts merged near-silence spans into LosslessCut / CueFold-compatible `start,end,name` CSV rows with configurable `--keep-pad` (default `0.10 s`) and `--min-keep` (default `0.25 s`), clamped to media duration and merging overlapping padded ranges.
+- **Two-pass FFmpeg `loudnorm` measurement & command generator (`measure_loudnorm_plan`, `format_loudnorm_plan`, `--format loudnorm`, `--loudnorm-plan`, `--target-lra`):** Runs FFmpeg's real `loudnorm=print_format=json` pass 1, handles silent/non-finite audio cleanly (`available: false`, strict JSON with no `NaN`/`Infinity`), detects `dynamic` mode honestly, preserves source sample rate via explicit `-ar` (avoiding FFmpeg's 192 kHz default), copies video streams (`-c:v copy`) when video is present, picks container-appropriate audio codecs, and emits a safe `-n` pass-2 command writing to `<stem>_normalized<ext>` without leaking full local directory paths.
+- Added additive `has_video` field on `source` in `mixlog/1` reports.
+- Added 3 synthetic integration tests covering keep-list segment math, real CueFold `cli.js --keep` round-trip, real pass-2 FFmpeg `loudnorm` execution verifying target `-16 LUFS` & `<= -1.0 dBTP`, silent input handling, and batch format guards (13 tests total).
+
+### Preserved
+- Full backward compatibility with `v0.1.0` and `v0.2.0` CLI flags, `mixlog/1` JSON (the `loudnorm_plan` object is attached only when requested via `--loudnorm-plan` or `--format loudnorm`), `mixlog/batch-1` JSON, CSV, Markdown, Audacity labels, SRT, WebVTT, and CueFold `cuefold/1` JSON.
+
 ## [0.2.0] — 2026-12-29
 
 ### Added
